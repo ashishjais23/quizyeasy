@@ -174,10 +174,17 @@ async def upload_pdf_stream(file: UploadFile = File(...)) -> StreamingResponse:
     threading.Thread(target=worker, daemon=True).start()
 
     async def event_generator():
+        yield f"data: {json.dumps({'type': 'progress', 'stage': 'validating', 'message': 'Upload received. Starting PDF analysis...', 'percent': 5})}\n\n"
+        idle_ticks = 0
         while True:
             try:
                 evt = event_queue.get_nowait()
+                idle_ticks = 0
             except queue.Empty:
+                idle_ticks += 1
+                if idle_ticks >= 40:  # ~2 seconds
+                    idle_ticks = 0
+                    yield ": keep-alive\n\n"
                 await asyncio.sleep(0.05)
                 continue
             if evt.get("type") == "_done":

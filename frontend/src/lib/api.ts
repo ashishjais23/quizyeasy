@@ -146,7 +146,11 @@ export function uploadPdfStream(
         }
         return
       }
-      reject(new Error('Upload finished without a processed document response.'))
+      reject(
+        new Error(
+          'Server connection was interrupted while processing your PDF. If it is a large scanned PDF, please try again or test with a smaller/text PDF.',
+        ),
+      )
     }
 
     xhr.onerror = () => {

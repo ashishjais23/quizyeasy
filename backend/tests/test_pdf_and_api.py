@@ -423,3 +423,41 @@ def test_sse_upload_and_quiz_generation_streams(isolated_env: TestClient, monkey
     assert len(q_complete) == 1
     assert q_complete[0]["quiz"]["total_questions"] == 1
 
+
+def test_digital_pdf_with_cover_image_skips_ocr(isolated_env: TestClient, monkeypatch):
+    # Page 1: Cover image with minimal text; Pages 2-3: full selectable text
+    img = Image.new("RGB", (600, 400), color="navy")
+    img_bytes = io.BytesIO()
+    img.save(img_bytes, format="PNG")
+
+    doc = pymupdf.open()
+    p1 = doc.new_page()
+    p1.insert_image(pymupdf.Rect(50, 50, 550, 350), stream=img_bytes.getvalue())
+    p1.insert_text((60, 400), "Title Slide")
+
+    p2 = doc.new_page()
+    p2.insert_text(
+        (50, 80),
+        "Chapter 1: Computer Networks\n"
+        "The OSI model defines seven layers from Physical up to Application.\n"
+        "TCP operates at the Transport layer providing reliable ordered delivery.\n"
+        "IP operates at the Network layer handling logical addressing and routing across subnets.",
+    )
+    pdf_bytes = doc.tobytes()
+    doc.close()
+
+    def fail_if_ocr_called(*args, **kwargs):
+        raise AssertionError("OCR should not run on predominantly digital PDFs with a cover image")
+
+    from app.services import pdf_processor
+
+    monkeypatch.setattr(pdf_processor, "_run_ocr_on_page", fail_if_ocr_called)
+
+    res = isolated_env.post(
+        "/api/documents/upload",
+        files={"file": ("cover_plus_text.pdf", pdf_bytes, "application/pdf")},
+    )
+    assert res.status_code == 200, res.text
+    assert res.json()["extraction_method"] == "text"
+    assert res.json()["ocr_pages"] == 0
+

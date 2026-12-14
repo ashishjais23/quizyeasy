@@ -157,10 +157,16 @@ async def generate_quiz_stream(req: QuizGenerateRequest) -> StreamingResponse:
     threading.Thread(target=worker, daemon=True).start()
 
     async def event_generator():
+        idle_ticks = 0
         while True:
             try:
                 evt = event_queue.get_nowait()
+                idle_ticks = 0
             except queue.Empty:
+                idle_ticks += 1
+                if idle_ticks >= 40:
+                    idle_ticks = 0
+                    yield ": keep-alive\n\n"
                 await asyncio.sleep(0.05)
                 continue
             if evt.get("type") == "_done":

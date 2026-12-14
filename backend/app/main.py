@@ -1,3 +1,11 @@
+import os
+
+# Keep native C/ONNX/OpenCV thread pools bounded on small containers (e.g. 512 MB RAM)
+os.environ.setdefault("OMP_NUM_THREADS", "1")
+os.environ.setdefault("OPENBLAS_NUM_THREADS", "1")
+os.environ.setdefault("MKL_NUM_THREADS", "1")
+os.environ.setdefault("NUMEXPR_NUM_THREADS", "1")
+
 import logging
 
 from fastapi import FastAPI

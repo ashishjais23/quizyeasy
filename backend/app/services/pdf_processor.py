@@ -1,14 +1,17 @@
+import gc
 import io
 import logging
 import re
 from collections import Counter
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Callable, Dict, List, Optional, Tuple
+from typing import Callable, List, Optional, Tuple
 
-import pymupdf
 import pdfplumber
+import pymupdf
 from PIL import Image
+
+from app.config import settings
 
 logger = logging.getLogger(__name__)
 
@@ -53,6 +56,8 @@ _ocr_available = False
 
 def is_ocr_available() -> bool:
     global _ocr_checked, _ocr_available
+    if not settings.enable_local_ocr:
+        return False
     if _ocr_checked:
         return _ocr_available
     try:
@@ -69,9 +74,26 @@ def _get_ocr_engine():
     global _ocr_engine
     if _ocr_engine is not None:
         return _ocr_engine
+    try:
+        import cv2
+
+        cv2.setNumThreads(1)
+    except Exception:
+        pass
+
     from rapidocr import RapidOCR
 
-    _ocr_engine = RapidOCR()
+    gc.collect()
+    _ocr_engine = RapidOCR(
+        params={
+            "Global.use_cls": False,
+            "Global.max_side_len": 1024,
+            "EngineConfig.onnxruntime.intra_op_num_threads": 1,
+            "EngineConfig.onnxruntime.inter_op_num_threads": 1,
+            "EngineConfig.onnxruntime.enable_mem_pattern": False,
+            "EngineConfig.onnxruntime.enable_cpu_mem_arena": False,
+        }
+    )
     return _ocr_engine
 
 
@@ -79,11 +101,21 @@ def _run_ocr_on_page(page: pymupdf.Page) -> str:
     if not is_ocr_available():
         return ""
     engine = _get_ocr_engine()
-    # Render at 200 DPI for crisp OCR of textbook/lecture scans
-    pix = page.get_pixmap(dpi=200, alpha=False)
+    # Keep DPI & image dimensions bounded so OCR stays safe on 512 MB containers
+    pix = page.get_pixmap(dpi=130, alpha=False)
     img = Image.open(io.BytesIO(pix.tobytes("png")))
+    del pix
+    max_dim = max(img.width, img.height)
+    if max_dim > 1280:
+        scale = 1280 / max_dim
+        img = img.resize(
+            (max(1, int(img.width * scale)), max(1, int(img.height * scale))),
+            Image.Resampling.LANCZOS,
+        )
     result = engine(img)
-    # RapidOCR 3.x returns an object with `.txts` or tuple `(res, elapse)`
+    img.close()
+    gc.collect()
+
     if result is None:
         return ""
     if hasattr(result, "txts") and result.txts:
@@ -111,7 +143,6 @@ NUMBERED_HEADING_REGEX = re.compile(
 
 
 def _clean_text(text: str) -> str:
-    # Normalize weird whitespace while preserving paragraph breaks
     text = text.replace("\x00", "")
     lines = [re.sub(r"[ \t]+", " ", ln).strip() for ln in text.splitlines()]
     cleaned_lines: List[str] = []
@@ -203,152 +234,152 @@ def extract_pdf_content(
 
         emit("extracting", f"Extracting text across {page_count} pages...", 25)
 
-        # 2. First pass: collect font statistics & raw page text
+        # 2. Streaming pass: extract plain text & compact line candidates without retaining heavy page dicts
         font_size_weights: Counter[float] = Counter()
-        raw_page_dicts: List[dict] = []
         raw_texts: List[str] = []
+        raw_line_candidates: List[List[Tuple[str, float, bool]]] = []
 
         for idx in range(page_count):
             page = doc[idx]
-            text_dict = page.get_text("dict")
-            raw_page_dicts.append(text_dict)
             plain_text = _clean_text(page.get_text("text") or "")
             raw_texts.append(plain_text)
 
+            text_dict = page.get_text("dict")
+            page_candidates: List[Tuple[str, float, bool]] = []
             for block in text_dict.get("blocks", []):
                 if block.get("type") != 0:
                     continue
                 for line in block.get("lines", []):
-                    for span in line.get("spans", []):
-                        span_text = (span.get("text") or "").strip()
-                        if span_text:
-                            sz = round(float(span.get("size", 11.0)), 1)
-                            font_size_weights[sz] += len(span_text)
+                    spans = [
+                        s for s in line.get("spans", []) if (s.get("text") or "").strip()
+                    ]
+                    if not spans:
+                        continue
+                    for span in spans:
+                        sz = round(float(span.get("size", 11.0)), 1)
+                        font_size_weights[sz] += len((span.get("text") or "").strip())
+
+                    line_text = re.sub(
+                        r"\s+",
+                        " ",
+                        " ".join(s.get("text", "") for s in spans),
+                    ).strip()
+                    if not _looks_like_noise_heading(line_text):
+                        max_size = max(float(s.get("size", 11.0)) for s in spans)
+                        is_bold = any(
+                            bool(int(s.get("flags", 0)) & 16)
+                            or "bold" in str(s.get("font", "")).lower()
+                            for s in spans
+                        )
+                        page_candidates.append((line_text, max_size, is_bold))
+            raw_line_candidates.append(page_candidates)
 
         body_font_size = (
             font_size_weights.most_common(1)[0][0] if font_size_weights else 11.0
         )
 
-        # 3. Page-by-page extraction with pdfplumber / OCR fallback where needed
+        # Determine whether PDF is predominantly scanned vs digital text (to avoid firing OCR on cover/diagram pages)
+        non_ws_counts = [len(re.sub(r"\s+", "", t)) for t in raw_texts]
+        total_non_ws = sum(non_ws_counts)
+        sparse_pages = sum(1 for c in non_ws_counts if c < 40)
+        text_pages = page_count - sparse_pages
+        mostly_digital_pdf = (
+            total_non_ws >= 200
+            and text_pages >= 1
+            and sparse_pages <= max(1, int(page_count * 0.45))
+        )
+
+        # 3. Page-by-page pdfplumber / OCR fallback where genuinely needed
         pages: List[ExtractedPage] = []
         heading_candidates: List[HeadingCandidate] = []
         ocr_pages = 0
 
-        # Open pdfplumber lazily only if any page looks sparse or complex
-        plumber_doc = None
-        try:
-            for idx in range(page_count):
-                page_num = idx + 1
-                page = doc[idx]
-                text = raw_texts[idx]
-                used_ocr = False
+        for idx in range(page_count):
+            page_num = idx + 1
+            page = doc[idx]
+            text = raw_texts[idx]
+            used_ocr = False
 
-                # If PyMuPDF found very little text, try pdfplumber first
-                if len(re.sub(r"\s+", "", text)) < 40:
-                    try:
-                        if plumber_doc is None:
-                            plumber_doc = pdfplumber.open(str(pdf_path))
+            if len(re.sub(r"\s+", "", text)) < 40:
+                # Try pdfplumber on sparse pages, then close immediately to keep RAM low
+                try:
+                    with pdfplumber.open(str(pdf_path)) as plumber_doc:
                         p_text = _clean_text(plumber_doc.pages[idx].extract_text() or "")
                         if len(p_text) > len(text):
                             text = p_text
-                    except Exception:
-                        pass
-
-                # If still very little text and page has images/drawings, trigger OCR
-                if len(re.sub(r"\s+", "", text)) < 40:
-                    has_visuals = bool(page.get_images(full=True)) or bool(
-                        page.get_drawings()
-                    )
-                    if has_visuals:
-                        if idx == 0 or ocr_pages == 0:
-                            emit(
-                                "ocr",
-                                f"Scanned page detected (page {page_num}). Running OCR extraction...",
-                                40,
-                            )
-                        ocr_text = _clean_text(_run_ocr_on_page(page))
-                        if len(ocr_text) > len(text):
-                            text = ocr_text
-                            used_ocr = True
-                            ocr_pages += 1
-
-                # Detect headings on this page using font & pattern heuristics
-                page_headings: List[HeadingCandidate] = []
-                if not used_ocr:
-                    for block in raw_page_dicts[idx].get("blocks", []):
-                        if block.get("type") != 0:
-                            continue
-                        for line in block.get("lines", []):
-                            spans = [s for s in line.get("spans", []) if (s.get("text") or "").strip()]
-                            if not spans:
-                                continue
-                            line_text = re.sub(
-                                r"\s+",
-                                " ",
-                                " ".join(s.get("text", "") for s in spans),
-                            ).strip()
-                            if _looks_like_noise_heading(line_text):
-                                continue
-
-                            max_size = max(float(s.get("size", body_font_size)) for s in spans)
-                            is_bold = any(bool(int(s.get("flags", 0)) & 16) or "bold" in str(s.get("font", "")).lower() for s in spans)
-
-                            if CHAPTER_REGEX.match(line_text):
-                                page_headings.append(
-                                    HeadingCandidate(level=1, title=line_text, page=page_num, source="pattern")
-                                )
-                            elif max_size >= body_font_size * 1.32:
-                                page_headings.append(
-                                    HeadingCandidate(level=1, title=line_text, page=page_num, source="font")
-                                )
-                            elif max_size >= body_font_size * 1.14 or (
-                                is_bold and NUMBERED_HEADING_REGEX.match(line_text)
-                            ):
-                                m = NUMBERED_HEADING_REGEX.match(line_text)
-                                lvl = 2 if (m and "." in m.group(1)) else 1 if m else 2
-                                page_headings.append(
-                                    HeadingCandidate(level=lvl, title=line_text, page=page_num, source="font")
-                                )
-                            elif is_bold and len(line_text.split()) <= 8 and line_text[0].isupper():
-                                page_headings.append(
-                                    HeadingCandidate(level=2, title=line_text, page=page_num, source="font")
-                                )
-                else:
-                    # For OCR pages, use text line heuristics
-                    for ln in text.splitlines():
-                        ln_s = ln.strip()
-                        if _looks_like_noise_heading(ln_s):
-                            continue
-                        if CHAPTER_REGEX.match(ln_s):
-                            page_headings.append(
-                                HeadingCandidate(level=1, title=ln_s, page=page_num, source="pattern")
-                            )
-                        elif NUMBERED_HEADING_REGEX.match(ln_s):
-                            m = NUMBERED_HEADING_REGEX.match(ln_s)
-                            lvl = 2 if (m and "." in m.group(1)) else 1
-                            page_headings.append(
-                                HeadingCandidate(level=lvl, title=ln_s, page=page_num, source="pattern")
-                            )
-
-                heading_candidates.extend(page_headings)
-                pages.append(
-                    ExtractedPage(
-                        page_number=page_num,
-                        text=text,
-                        used_ocr=used_ocr,
-                        headings=page_headings,
-                    )
-                )
-
-                if page_count >= 10 and (idx + 1) % max(1, page_count // 5) == 0:
-                    pct = 25 + int(40 * (idx + 1) / page_count)
-                    emit("extracting", f"Processed {idx + 1} of {page_count} pages...", pct)
-        finally:
-            if plumber_doc is not None:
-                try:
-                    plumber_doc.close()
                 except Exception:
                     pass
+
+            if len(re.sub(r"\s+", "", text)) < 40 and not mostly_digital_pdf:
+                has_visuals = bool(page.get_images(full=True)) or bool(
+                    page.get_drawings()
+                )
+                if has_visuals:
+                    if ocr_pages == 0:
+                        emit(
+                            "ocr",
+                            f"Scanned page detected (page {page_num}). Running OCR extraction...",
+                            40,
+                        )
+                    ocr_text = _clean_text(_run_ocr_on_page(page))
+                    if len(ocr_text) > len(text):
+                        text = ocr_text
+                        used_ocr = True
+                        ocr_pages += 1
+
+            # Detect headings for this page
+            page_headings: List[HeadingCandidate] = []
+            if not used_ocr:
+                for line_text, max_size, is_bold in raw_line_candidates[idx]:
+                    if CHAPTER_REGEX.match(line_text):
+                        page_headings.append(
+                            HeadingCandidate(level=1, title=line_text, page=page_num, source="pattern")
+                        )
+                    elif max_size >= body_font_size * 1.32:
+                        page_headings.append(
+                            HeadingCandidate(level=1, title=line_text, page=page_num, source="font")
+                        )
+                    elif max_size >= body_font_size * 1.14 or (
+                        is_bold and NUMBERED_HEADING_REGEX.match(line_text)
+                    ):
+                        m = NUMBERED_HEADING_REGEX.match(line_text)
+                        lvl = 2 if (m and "." in m.group(1)) else 1 if m else 2
+                        page_headings.append(
+                            HeadingCandidate(level=lvl, title=line_text, page=page_num, source="font")
+                        )
+                    elif is_bold and len(line_text.split()) <= 8 and line_text[0].isupper():
+                        page_headings.append(
+                            HeadingCandidate(level=2, title=line_text, page=page_num, source="font")
+                        )
+            else:
+                for ln in text.splitlines():
+                    ln_s = ln.strip()
+                    if _looks_like_noise_heading(ln_s):
+                        continue
+                    if CHAPTER_REGEX.match(ln_s):
+                        page_headings.append(
+                            HeadingCandidate(level=1, title=ln_s, page=page_num, source="pattern")
+                        )
+                    elif NUMBERED_HEADING_REGEX.match(ln_s):
+                        m = NUMBERED_HEADING_REGEX.match(ln_s)
+                        lvl = 2 if (m and "." in m.group(1)) else 1
+                        page_headings.append(
+                            HeadingCandidate(level=lvl, title=ln_s, page=page_num, source="pattern")
+                        )
+
+            heading_candidates.extend(page_headings)
+            pages.append(
+                ExtractedPage(
+                    page_number=page_num,
+                    text=text,
+                    used_ocr=used_ocr,
+                    headings=page_headings,
+                )
+            )
+
+            if page_count >= 10 and (idx + 1) % max(1, page_count // 5) == 0:
+                pct = 25 + int(40 * (idx + 1) / page_count)
+                emit("extracting", f"Processed {idx + 1} of {page_count} pages...", pct)
 
         total_chars = sum(len(re.sub(r"\s+", "", p.text)) for p in pages)
         total_words = sum(len(p.text.split()) for p in pages)
@@ -356,7 +387,7 @@ def extract_pdf_content(
         if total_chars < 60 or total_words < 12:
             if not is_ocr_available():
                 raise PDFExtractionError(
-                    "Could not extract readable text from this PDF (it appears to be scanned or image-based, and OCR is unavailable)."
+                    "Could not extract readable text from this PDF (it appears to be scanned or image-based, and OCR is disabled on this server)."
                 )
             raise PDFExtractionError(
                 "Could not extract readable text from this PDF even after OCR. Please check that the PDF contains legible text or clear scans."

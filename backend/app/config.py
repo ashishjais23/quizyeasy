@@ -27,6 +27,7 @@ class Settings(BaseSettings):
     cors_origins: str = "http://localhost:5173,http://127.0.0.1:5173"
     max_file_size_mb: int = 50
     rate_limit_requests_per_minute: int = 30
+    enable_local_ocr: bool = True
     database_path: str = str(BACKEND_DIR / "data" / "quizlens.db")
     upload_dir: str = str(BACKEND_DIR / "data" / "uploads")
 
